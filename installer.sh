@@ -413,9 +413,9 @@ check_deps()
 		exit 1 ;
 	}
 
-	type wget >> /dev/null 2>&1 || \
+	type curl >> /dev/null 2>&1 || \
 	{
-		printf "\\n\\tError: wget not installed.\\n" ;
+		printf "\\n\\tError: curl not installed.\\n" ;
 		exit 1 ;
 	}
 
@@ -1158,8 +1158,9 @@ fetch_stage4()
 	for i in "${STAGE4_FILES[@]}" ; do
 		STAGE4_URL="${GITHUB_DOWNLOADS}/${STAGE4_TAG}/${i}"
 
-		# 10 second timeout, 5 tries
-		if_log wget -T 10 -t 5 "${STAGE4_URL}" || \
+		# connect timeout 10s, abort if <1 KB/s for 10s, 5 retries
+		if_log curl -fL --retry 5 --retry-delay 2 --connect-timeout 10 \
+			--speed-limit 1000 --speed-time 10 -O "${STAGE4_URL}" || \
 		{
 			printf "\\n\\tError: Failed to fetch: %s\\n" "${STAGE4_URL}" ;
 			exit 1 ;
