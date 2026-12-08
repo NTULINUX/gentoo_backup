@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +31,21 @@ from PySide6.QtWidgets import (
 )
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+# Run as root (via pkexec) to cancel the installer. $1 is the installer's
+# process group id (the installer is started under setsid, so pid == pgid).
+# Sends SIGINT first so installer.sh traps can clean up, then escalates.
+CANCEL_SCRIPT = r'''
+pg="$1"
+kill -INT -- "-$pg" || exit 1
+for s in TERM KILL; do
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep 0.5
+    kill -0 -- "-$pg" 2>/dev/null || exit 0
+  done
+  kill -"$s" -- "-$pg" 2>/dev/null
+done
+'''
 
 
 def _node_is_zram(node: dict) -> bool:
@@ -102,9 +116,12 @@ class InstallerWindow(QMainWindow):
         super().__init__()
         self.script_path = script_path
         self.process: QProcess | None = None
+        self.killer: QProcess | None = None
         self._pending_answers: list[str] = []
         self._last_prompt_index: int = -1
         self._cancel_requested: bool = False
+        self._auto_scroll: bool = True
+        self._updating_scroll: bool = False
 
         self.setWindowTitle("Gentoo LinuxCNC Stage4 Installer")
         self.resize(920, 740)
@@ -230,10 +247,17 @@ class InstallerWindow(QMainWindow):
         mono.setPointSize(10)
         self.log_view.setFont(mono)
         self.log_view.setStyleSheet("background-color: #121417; color: #e6edf3;")
+        self.log_view.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         log_layout.addWidget(self.log_view)
         main_layout.addWidget(log_group, stretch=1)
 
         self._on_boot_mode_changed(self.boot_mode_combo.currentText())
+
+    def _on_scroll_changed(self, value: int) -> None:
+        if self._updating_scroll:
+            return
+        scrollbar = self.log_view.verticalScrollBar()
+        self._auto_scroll = value >= scrollbar.maximum()
 
     def _browse_script(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -283,12 +307,17 @@ class InstallerWindow(QMainWindow):
     def _clear_log(self) -> None:
         self.log_view.clear()
         self._last_prompt_index = -1
+        self._auto_scroll = True
 
     def _append_log(self, text: str, color: str | None = None) -> None:
         clean = ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
         if not clean:
             return
-        cursor = self.log_view.textCursor()
+
+        scrollbar = self.log_view.verticalScrollBar()
+        prev_value = scrollbar.value()
+
+        cursor = QTextCursor(self.log_view.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
         fmt = cursor.charFormat()
         if color:
@@ -297,8 +326,15 @@ class InstallerWindow(QMainWindow):
             fmt.setForeground(QColor("#e6edf3"))
         cursor.setCharFormat(fmt)
         cursor.insertText(clean)
-        self.log_view.setTextCursor(cursor)
-        self.log_view.ensureCursorVisible()
+
+        self._updating_scroll = True
+        try:
+            if self._auto_scroll:
+                scrollbar.setValue(scrollbar.maximum())
+            else:
+                scrollbar.setValue(prev_value)
+        finally:
+            self._updating_scroll = False
 
     def _validate_inputs(self) -> tuple[bool, str]:
         script = Path(self.script_edit.text().strip())
@@ -338,7 +374,7 @@ class InstallerWindow(QMainWindow):
 
         reply = QMessageBox.warning(
             self,
-            "DESTRUCTIVE ACTION — Confirm Drive Wipe",
+            "DESTRUCTIVE ACTION",
             f"<b>ALL DATA ON <code>{drive}</code> WILL BE PERMANENTLY ERASED!</b><br><br>"
             f"<b>Boot Mode:</b> {boot_mode}<br>"
             f"<b>Filesystem:</b> {fs_type}<br>"
@@ -387,9 +423,12 @@ class InstallerWindow(QMainWindow):
         self._cancel_requested = False
 
         script_path = str(Path(self.script_edit.text().strip()).resolve())
+        # setsid makes the installer its own process-group leader, so its pid
+        # doubles as the pgid that the cancel script signals.
+        setsid_path = shutil.which("setsid") or "/usr/bin/setsid"
         if os.geteuid() == 0:
-            program = "/bin/bash"
-            args = [script_path]
+            program = setsid_path
+            args = ["/bin/bash", script_path]
         else:
             pkexec_path = shutil.which("pkexec")
             if not pkexec_path:
@@ -400,7 +439,7 @@ class InstallerWindow(QMainWindow):
                 )
                 return
             program = pkexec_path
-            args = ["/bin/bash", script_path]
+            args = [setsid_path, "/bin/bash", script_path]
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -475,40 +514,53 @@ class InstallerWindow(QMainWindow):
                 "#ff7b72",
             )
 
-    def _signal_process_group(self, pid: int, sig: signal.Signals) -> None:
-        if pid <= 0:
-            return
-        try:
-            os.killpg(os.getpgid(pid), sig)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                pass
-
     def _terminate_process(self) -> None:
         if not self.process or self.process.state() == QProcess.ProcessState.NotRunning:
+            return
+        if self.killer and self.killer.state() != QProcess.ProcessState.NotRunning:
             return
 
         self._cancel_requested = True
         self._pending_answers.clear()
         self.stop_btn.setEnabled(False)
-        self._append_log("\nSending Ctrl+C (SIGINT)...\n", "#d29922")
+        pgid = int(self.process.processId())
+        self._append_log("\nCancelling (SIGINT, escalating to TERM/KILL)...\n", "#d29922")
 
-        pid = int(self.process.processId())
-        # Also send ASCII ETX (\x03) in case an interactive prompt/child reads stdin
-        self.process.write(b"\x03")
-        self._signal_process_group(pid, signal.SIGINT)
+        cancel_args = ["/bin/bash", "-c", CANCEL_SCRIPT, "cancel", str(pgid)]
+        if os.geteuid() == 0:
+            program, args = cancel_args[0], cancel_args[1:]
+        else:
+            program, args = (shutil.which("pkexec") or "pkexec"), cancel_args
 
-        if not self.process.waitForFinished(2500):
-            self._append_log("Process still running; sending SIGTERM...\n", "#d29922")
-            self._signal_process_group(pid, signal.SIGTERM)
-            if not self.process.waitForFinished(2500):
-                self._append_log("Process still running; sending SIGKILL...\n", "#ff7b72")
-                self._signal_process_group(pid, signal.SIGKILL)
-                self.process.waitForFinished(1500)
+        self.killer = QProcess(self)
+        self.killer.finished.connect(self._on_killer_finished)
+        self.killer.errorOccurred.connect(self._on_killer_error)
+        self.killer.start(program, args)
+
+    def _on_killer_finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        running = self.process and self.process.state() != QProcess.ProcessState.NotRunning
+        if code != 0 and running:
+            # Auth dialog dismissed or kill failed; let the user try again.
+            self._cancel_requested = False
+            self.stop_btn.setEnabled(True)
+            self._append_log("Cancel failed or was not authorized; press Cancel to retry.\n", "#ff7b72")
+
+    def _on_killer_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._cancel_requested = False
+            self.stop_btn.setEnabled(True)
+            self._append_log("Could not start pkexec for cancel.\n", "#ff7b72")
+
+    def closeEvent(self, event) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self,
+                "Installer Running",
+                "The installer is still running. Press Cancel and wait for it to stop before closing.",
+            )
+            event.ignore()
+            return
+        event.accept()
 
 
 def main() -> int:
