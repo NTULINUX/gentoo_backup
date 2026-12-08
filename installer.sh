@@ -22,9 +22,12 @@ HOME_MOUNT_SUBDIR="${ROOT_MOUNT}/home/${HOME_USER}"
 GITHUB_DOWNLOADS="https://github.com/NTULINUX/gentoo_backup/releases/download"
 STAGE4_TAG="v0.5.2-alpha"
 STAGE4_NAME="gentoo-lcnc-${STAGE4_TAG}"
-STAGE4_SRCURI_PART01="${GITHUB_DOWNLOADS}/${STAGE4_TAG}/${STAGE4_NAME}.tar.xz.part01"
-STAGE4_SRCURI_PART02="${GITHUB_DOWNLOADS}/${STAGE4_TAG}/${STAGE4_NAME}.tar.xz.part02"
-STAGE4_CHECKSUM="${GITHUB_DOWNLOADS}/${STAGE4_TAG}/${STAGE4_NAME}.b2sum"
+
+STAGE4_FILES=(
+	"${STAGE4_NAME}.tar.xz.part01"
+	"${STAGE4_NAME}.tar.xz.part02"
+	"${STAGE4_NAME}.b2sum"
+)
 
 sanity_checks()
 {
@@ -51,6 +54,8 @@ sanity_checks()
 
 verbose_prompt()
 {
+	local VERBOSE_ARG
+
 	printf "\\n\\tEnable verbose installation?\\n
 \\tThis may help diagnose problems with installation but may produce
 \\texcessive terminal scrollback.\\n
@@ -95,6 +100,8 @@ if_log()
 
 verify_psabi()
 {
+	local X86_64_V3 FLAGS i
+
 	printf "\\n\\tChecking CPU requirements...\\n"
 
 	X86_64_V3="
@@ -135,6 +142,8 @@ verify_psabi()
 
 linux_ver()
 {
+	local LINUX_MAJOR_VER LINUX_MINOR_VER
+
 	printf "\\tChecking Linux kernel version...\\n"
 
 	LINUX_MAJOR_VER=$(uname -r | cut -d '.' -f1)
@@ -155,6 +164,11 @@ linux_ver()
 # are disabled, do not error out until all options have been gathered.
 linux_config_check()
 {
+	local KCONFIG BTRFS_OPTIONS EXT4_OPTIONS F2FS_OPTIONS XFS_OPTIONS \
+		BTRFS_STRINGS EXT4_STRINGS F2FS_STRINGS XFS_STRINGS \
+		BTRFS_ERROR_THROWN EXT4_ERROR_THROWN F2FS_ERROR_THROWN \
+		XFS_ERROR_THROWN i
+
 	if [[ -r "/proc/config.gz" ]] ; then
 		KCONFIG="/proc/config.gz"
 	elif [[ -r "/boot/config-$(uname -r)" ]] ; then
@@ -200,6 +214,11 @@ linux_config_check()
 	mapfile -s 1 -t XFS_STRINGS < <(printf "%s" "${XFS_OPTIONS}" | \
 		sed -e 's/\t//g' -e '$d')
 
+	BTRFS_ERROR_THROWN=0
+	EXT4_ERROR_THROWN=0
+	F2FS_ERROR_THROWN=0
+	XFS_ERROR_THROWN=0
+
 	# Throw all errors first before exiting
 	set +e
 
@@ -212,8 +231,6 @@ linux_config_check()
 			printf "\\n\\tError: %s is not set.\\n" \
 				"CONFIG_${BTRFS_STRINGS[$i]}"
 			BTRFS_ERROR_THROWN=1
-		else
-			BTRFS_ERROR_THROWN=0
 		fi
 	done
 
@@ -226,8 +243,6 @@ linux_config_check()
 			printf "\\n\\tError: %s is not set.\\n" \
 				"CONFIG_${EXT4_STRINGS[$i]}"
 			EXT4_ERROR_THROWN=1
-		else
-			EXT4_ERROR_THROWN=0
 		fi
 	done
 
@@ -240,8 +255,6 @@ linux_config_check()
 			printf "\\n\\tError: %s is not set.\\n" \
 				"CONFIG_${F2FS_STRINGS[$i]}"
 			F2FS_ERROR_THROWN=1
-		else
-			F2FS_ERROR_THROWN=0
 		fi
 	done
 
@@ -254,8 +267,6 @@ linux_config_check()
 			printf "\\n\\tError: %s is not set.\\n" \
 				"CONFIG_${XFS_STRINGS[$i]}"
 			XFS_ERROR_THROWN=1
-		else
-			XFS_ERROR_THROWN=0
 		fi
 	done
 
@@ -276,6 +287,8 @@ linux_config_check()
 # Put version checks into their own section for ease of maintenance
 btrfs_ver()
 {
+	local BTRFS_MAJOR_VER BTRFS_MINOR_VER
+
 	BTRFS_MAJOR_VER=$(mkfs.btrfs -V | grep -o "[0-9]" | sed -n '1p')
 	BTRFS_MINOR_VER=$(mkfs.btrfs -V | grep -o "[0-9]" | sed -n '2p')
 
@@ -293,6 +306,8 @@ btrfs_ver()
 
 f2fs_ver()
 {
+	local F2FS_MAJOR_VER F2FS_MINOR_VER
+
 	F2FS_MAJOR_VER=$(mkfs.f2fs -V | cut -d ' ' -f2 | cut -d '.' -f1)
 	F2FS_MINOR_VER=$(mkfs.f2fs -V | cut -d ' ' -f2 | cut -d '.' -f2)
 
@@ -310,6 +325,8 @@ f2fs_ver()
 
 xfs_ver()
 {
+	local XFS_MAJOR_VER XFS_MINOR_VER
+
 	XFS_MAJOR_VER=$(mkfs.xfs -V | grep -o "[0-9]" | sed -n '1p')
 	XFS_MINOR_VER=$(mkfs.xfs -V | grep -o "[0-9]" | sed -n '2p')
 
@@ -408,11 +425,19 @@ check_deps()
 		exit 1 ;
 	}
 
+	type pv >> /dev/null 2>&1 || \
+	{
+		printf "\\n\\tError: pv not found.\\n" ;
+		exit 1 ;
+	}
+
 	printf "\\n\\tDone.\\n"
 }
 
 legacy_or_uefi()
 {
+	local INSTALL_TYPE_ARG
+
 	printf "\\n\\tPlease choose legacy or UEFI for installation.\\n
 \\tValid options:
 \\t\\tLEGACY/Legacy/legacy
@@ -504,6 +529,8 @@ removable_prompt()
 
 check_drive()
 {
+	local ROOT_BLOCK PARTITIONS i
+
 	printf "\\n\\tPreparing drives...\\n"
 
 	check_drive_prompt
@@ -624,6 +651,8 @@ check_drive()
 
 choose_filesystem()
 {
+	local FSTYPE_ARG
+
 	printf "\\n\\tPlease select your choice of filesystem.
 \\tFor NVMe and SSDs, F2FS may give best performance.\\n
 \\tValid options (Enter for default):
@@ -719,6 +748,8 @@ partition_sizes()
 
 initrd_type()
 {
+	local INITRD_TYPE_ARG
+
 	printf "\\n\\tWould you like a generic or targeted initramfs?\\n
 \\tIf you choose generic, the image will be able to boot on most systems
 \\tother than this one, making it more portable. If you choose targeted,
@@ -782,6 +813,8 @@ wipe_drive()
 
 partition_drive()
 {
+	local BIOS_GUID EFI_GUID BOOT_GUID HOME_GUID ROOT_GUID
+
 	if [[ "${INSTALL_TYPE}" == "LEGACY" ]] ; then
 		BIOS_GUID="21686148-6449-6E6F-744E-656564454649"
 	elif [[ "${INSTALL_TYPE}" == "UEFI" ]] ; then
@@ -895,6 +928,8 @@ partition_drive()
 
 format_partitions()
 {
+	local F2FS_DEFAULTS
+
 	printf "\\n\\tFormatting partitions...\\n\\n"
 
 	# Only if UEFI is enabled do we format the first partition
@@ -1000,6 +1035,8 @@ format_partitions()
 		}
 	fi
 
+	sleep 5 && sync
+
 	printf "\\n\\tDone.\\n"
 }
 
@@ -1104,6 +1141,8 @@ mount_init_filesystems()
 
 fetch_stage4()
 {
+	local STAGE4_URL i
+
 	printf "\\n\\tFetching Gentoo for LinuxCNC files.
 \\tThis may take awhile...\\n"
 
@@ -1116,72 +1155,55 @@ fetch_stage4()
 		exit 1 ;
 	}
 
-	# 10 second timeout, 5 tries
-	if_log wget -T 10 -t 5 "${STAGE4_SRCURI_PART01}" || \
-	{
-		printf "\\n\\tError: Failed to fetch stage4 (1/2) tarball.\\n" ;
-		exit 1 ;
-	}
+	for i in "${STAGE4_FILES[@]}" ; do
+		STAGE4_URL="${GITHUB_DOWNLOADS}/${STAGE4_TAG}/${i}"
 
-	if_log wget -T 10 -t 5 "${STAGE4_SRCURI_PART02}" || \
-	{
-		printf "\\n\\tError: Failed to fetch stage4 (2/2) tarball.\\n" ;
-		exit 1 ;
-	}
-
-	if_log wget -T 10 -t 5 "${STAGE4_CHECKSUM}" || \
-	{
-		printf "\\n\\tError: Failed to fetch stage4 checksum.\\n" ;
-		exit 1 ;
-	}
+		# 10 second timeout, 5 tries
+		if_log wget -T 10 -t 5 "${STAGE4_URL}" || \
+		{
+			printf "\\n\\tError: Failed to fetch: %s\\n" "${STAGE4_URL}" ;
+			exit 1 ;
+		}
+	done
 
 	printf "\\n\\tDone.\\n"
 }
 
 find_or_fetch()
 {
+	local LOCAL_STAGE4_DIR SRC_FILE i
+
 	printf "\\n\\tSpecify local directory containing stage4 tarballs
 \\tor leave empty and press Enter to download:\\n\\n"
 
 	read -r "LOCAL_STAGE4_DIR" ; printf "\\n"
 
 	if [[ -n "${LOCAL_STAGE4_DIR}" ]] ; then
-		if [[ -r "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part01" && \
-			-r "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part02" && \
-			-r "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.b2sum" ]]
-		then
-			printf "\\tLocal files found, copying files to: %s\\n" \
-				"${ROOT_MOUNT}"
+		for i in "${STAGE4_FILES[@]}" ; do
+			SRC_FILE="${LOCAL_STAGE4_DIR}/${i}"
 
-			if_log cp -arv "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part01" \
-				"${ROOT_MOUNT}/" || \
+			if [[ ! -r "${SRC_FILE}" ]] ; then
+				printf "\\n\\tError: File not found: %s\\n" \
+					"${SRC_FILE}"
+				exit 1
+			fi
+		done
+
+		printf "\\tLocal files found, copying files to: %s\\n" \
+			"${ROOT_MOUNT}"
+
+		for i in "${STAGE4_FILES[@]}" ; do
+			SRC_FILE="${LOCAL_STAGE4_DIR}/${i}"
+
+			if_log cp -arv "${SRC_FILE}" "${ROOT_MOUNT}/" || \
 			{
-				printf "\\n\\tError: Failed to copy stage4 (1/2) tarball.\\n" ;
+				printf "\\n\\tError: Failed to copy: %s to:\\n\\t%s\\n" \
+					"${SRC_FILE}" "${ROOT_MOUNT}" ;
 				exit 1 ;
 			}
+		done
 
-			if_log cp -arv "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part02" \
-				"${ROOT_MOUNT}/" || \
-			{
-				printf "\\n\\tError: Failed to copy stage4 (2/2) tarball.\\n" ;
-				exit 1 ;
-			}
-
-			if_log cp -arv "${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.b2sum" \
-				"${ROOT_MOUNT}/" || \
-			{
-				printf "\\n\\tError: Failed to copy stage4 checksum.\\n" ;
-				exit 1 ;
-			}
-
-			printf "\\n\\tDone.\\n"
-		else
-			printf "\\n\\tError: One or more files not found:\\n\\t%s\\n\\t%s\\n\\t%s\\n" \
-				"${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part01" \
-				"${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.tar.xz.part02" \
-				"${LOCAL_STAGE4_DIR}/${STAGE4_NAME}.b2sum"
-			exit 1
-		fi
+		printf "\\n\\tDone.\\n"
 	else
 		fetch_stage4
 	fi
@@ -1215,25 +1237,65 @@ verify_stage4()
 
 install_stage4()
 {
-	printf "\\n\\tInstalling Gentoo for LinuxCNC.
-\\tThis may take awhile...\\n"
+	local STAGE4_PARTS PIPE_STATUS CAT_RC PV_RC TAR_RC TOTAL_BYTES PART_BYTES i
 
-	if [[ -r "${ROOT_MOUNT}/${STAGE4_NAME}.tar.xz.part01" && \
-		-r "${ROOT_MOUNT}/${STAGE4_NAME}.tar.xz.part02" ]]
-	then
-		cat "${ROOT_MOUNT}/${STAGE4_NAME}.tar.xz.part01" \
-			"${ROOT_MOUNT}/${STAGE4_NAME}.tar.xz.part02" | \
-			tar -xpJf - --numeric-owner --xattrs-include='*.*' \
-			-C "${ROOT_MOUNT}/" || \
-			{
-				printf "\\n\\tError: Failed to decompress stage4 tarballs to: %s\\n" \
-					"${ROOT_MOUNT}/" ;
-				exit 1 ;
-			}
-	else
-		printf "\\n\\tError: Unable to read stage4 tarballs."
+	TOTAL_BYTES=0
+	STAGE4_PARTS=()
+
+	for i in "${STAGE4_FILES[@]}" ; do
+		if [[ "${i}" == *".tar.xz.part"* ]] ; then
+			STAGE4_PARTS+=( "${ROOT_MOUNT}/${i}" )
+		fi
+	done
+
+	printf "\\n\\tInstalling Gentoo for LinuxCNC.\\n\\tThis may take awhile...\\n"
+
+	if [[ "${#STAGE4_PARTS[@]}" -eq 0 ]] ; then
+		printf "\\n\\tError: Unable to read stage4 tarballs.\\n"
 		exit 1
 	fi
+
+	for i in "${STAGE4_PARTS[@]}" ; do
+		if [[ ! -r "${i}" ]] ; then
+			printf "\\n\\tError: Missing or unreadable stage4 tarball: %s\\n" \
+				"${i}"
+			exit 1
+		fi
+
+		PART_BYTES=$(stat -c '%s' -- "${i}") || \
+		{
+			printf "\\n\\tError: Unable to determine size of: %s\\n" \
+				"${i}" ;
+			exit 1 ;
+		}
+
+		TOTAL_BYTES=$(( TOTAL_BYTES + PART_BYTES ))
+	done
+
+	set +e
+	cat "${STAGE4_PARTS[@]}" | \
+		pv -f -p -e -r -s "${TOTAL_BYTES}" | \
+		tar -xpJf - --numeric-owner --xattrs-include='*.*' \
+		-C "${ROOT_MOUNT}/"
+	PIPE_STATUS=( "${PIPESTATUS[@]}" )
+	set -e
+
+	CAT_RC="${PIPE_STATUS[0]}"
+	PV_RC="${PIPE_STATUS[1]}"
+	TAR_RC="${PIPE_STATUS[2]}"
+
+	if [[ "${CAT_RC}" -ne 0 || \
+		"${PV_RC}" -ne 0 || \
+		"${TAR_RC}" -ne 0 ]]
+	then
+		printf "\\n\\tError: Failed to decompress stage4 tarballs to: %s\\n" \
+			"${ROOT_MOUNT}/"
+		printf "\\tReturn codes -> cat: %s, pv: %s, tar: %s\\n" \
+			"${CAT_RC}" "${PV_RC}" "${TAR_RC}"
+		exit 1
+	fi
+
+	printf "\\tSyncing disks...\\n"
 
 	sleep 5 && sync
 
@@ -1605,7 +1667,7 @@ cleanup()
 	{
 		printf "\\n\\tError: Failed to remove non-empty directory: %s\\n" \
 			"${ROOT_MOUNT}"
-		exit 1
+		exit 1 ;
 	}
 
 	printf "\\n\\tDone.\\n"

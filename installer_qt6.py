@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""PySide6 GUI front end for the Gentoo stage4 LinuxCNC installer script."""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QProcess, Qt
+from PySide6.QtGui import QColor, QFont, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _node_is_zram(node: dict) -> bool:
+    dev_type = str(node.get("type") or "").lower()
+    name = str(node.get("name") or "")
+    path = str(node.get("path") or (f"/dev/{name}" if name else ""))
+    return dev_type == "zram" or path.startswith("/dev/zram") or name.startswith("zram")
+
+
+def _subtree_has_mount(node: dict) -> bool:
+    if _node_is_zram(node):
+        return False
+
+    mountpoint = node.get("mountpoint")
+    mountpoints = node.get("mountpoints")
+    if mountpoint:
+        return True
+    if isinstance(mountpoints, list) and any(mp for mp in mountpoints if mp):
+        return True
+
+    children = node.get("children")
+    if isinstance(children, list):
+        return any(_subtree_has_mount(child) for child in children if isinstance(child, dict))
+
+    return False
+
+
+def detect_block_devices() -> list[str]:
+    """Return unmounted non-zram whole block devices (e.g. /dev/sda, /dev/nvme0n1)."""
+    try:
+        proc = subprocess.run(
+            ["lsblk", "-J", "-o", "NAME,PATH,TYPE,MOUNTPOINT,MOUNTPOINTS"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout)
+    except Exception:
+        return []
+
+    devices: list[str] = []
+    blockdevices = data.get("blockdevices")
+    if not isinstance(blockdevices, list):
+        return []
+
+    for node in blockdevices:
+        if not isinstance(node, dict):
+            continue
+        if _node_is_zram(node):
+            continue
+        if str(node.get("type") or "").lower() != "disk":
+            continue
+        if _subtree_has_mount(node):
+            continue
+
+        name = str(node.get("name") or "")
+        path = str(node.get("path") or (f"/dev/{name}" if name else ""))
+        if path.startswith("/dev/") and path not in devices:
+            devices.append(path)
+
+    return devices
+
+
+class InstallerWindow(QMainWindow):
+    """Main window driving installer.sh through QProcess."""
+
+    def __init__(self, script_path: Path) -> None:
+        super().__init__()
+        self.script_path = script_path
+        self.process: QProcess | None = None
+        self._pending_answers: list[str] = []
+        self._last_prompt_index: int = -1
+        self._cancel_requested: bool = False
+
+        self.setWindowTitle("Gentoo LinuxCNC Stage4 Installer")
+        self.resize(920, 740)
+        self._build_ui()
+        self._refresh_devices()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+
+        header = QLabel(
+            "<b>Gentoo Stage4 Installer for LinuxCNC</b> — GUI Front End for <code>installer.sh</code>"
+        )
+        header.setTextFormat(Qt.TextFormat.RichText)
+        main_layout.addWidget(header)
+
+        # --- Script & Options ---
+        script_group = QGroupBox("Installer Script & General Options")
+        script_form = QFormLayout(script_group)
+
+        script_row = QHBoxLayout()
+        self.script_edit = QLineEdit(str(self.script_path))
+        script_browse_btn = QPushButton("Browse…")
+        script_browse_btn.clicked.connect(self._browse_script)
+        script_row.addWidget(self.script_edit)
+        script_row.addWidget(script_browse_btn)
+        script_form.addRow("Script Path:", script_row)
+
+        self.verbose_check = QCheckBox("Enable verbose installation output")
+        script_form.addRow("Verbosity:", self.verbose_check)
+
+        main_layout.addWidget(script_group)
+
+        # --- Boot & Target Drive ---
+        target_group = QGroupBox("Firmware & Target Drive")
+        target_form = QFormLayout(target_group)
+
+        self.boot_mode_combo = QComboBox()
+        self.boot_mode_combo.addItems(["UEFI", "LEGACY"])
+        self.boot_mode_combo.currentTextChanged.connect(self._on_boot_mode_changed)
+        target_form.addRow("Firmware Mode:", self.boot_mode_combo)
+
+        drive_row = QHBoxLayout()
+        self.drive_combo = QComboBox()
+        self.drive_combo.currentTextChanged.connect(self._on_drive_changed)
+        refresh_btn = QPushButton("Refresh Drives")
+        refresh_btn.clicked.connect(self._refresh_devices)
+        drive_row.addWidget(self.drive_combo, stretch=1)
+        drive_row.addWidget(refresh_btn)
+        target_form.addRow("Target Drive:", drive_row)
+
+        self.removable_check = QCheckBox(
+            "Removable media (passes --removable to UEFI grub-install)"
+        )
+        target_form.addRow("Removable Media:", self.removable_check)
+
+        main_layout.addWidget(target_group)
+
+        # --- Filesystem, Sizes & Initramfs ---
+        storage_group = QGroupBox("Filesystem, Partition Sizes & Initramfs")
+        storage_form = QFormLayout(storage_group)
+
+        self.fs_combo = QComboBox()
+        self.fs_combo.addItems(["EXT4", "F2FS", "BTRFS", "XFS"])
+        storage_form.addRow("Filesystem:", self.fs_combo)
+
+        self.home_size_spin = QSpinBox()
+        self.home_size_spin.setRange(2, 16000)
+        self.home_size_spin.setValue(4)
+        self.home_size_spin.setSuffix(" GB")
+        storage_form.addRow("/home Size:", self.home_size_spin)
+
+        self.root_size_spin = QSpinBox()
+        self.root_size_spin.setRange(16, 16000)
+        self.root_size_spin.setValue(20)
+        self.root_size_spin.setSuffix(" GB")
+        storage_form.addRow("/ (Root) Size:", self.root_size_spin)
+
+        self.initrd_combo = QComboBox()
+        self.initrd_combo.addItems(["TARGETED", "GENERIC"])
+        storage_form.addRow("Initramfs Type:", self.initrd_combo)
+
+        dir_row = QHBoxLayout()
+        self.local_dir_edit = QLineEdit()
+        self.local_dir_edit.setPlaceholderText(
+            "Leave empty to download stage4 tarballs from GitHub"
+        )
+        dir_browse_btn = QPushButton("Browse…")
+        dir_browse_btn.clicked.connect(self._browse_stage4_dir)
+        dir_row.addWidget(self.local_dir_edit)
+        dir_row.addWidget(dir_browse_btn)
+        storage_form.addRow("Local Stage4 Dir:", dir_row)
+
+        main_layout.addWidget(storage_group)
+
+        # --- Action Buttons ---
+        btn_row = QHBoxLayout()
+        self.start_btn = QPushButton("Start Installation")
+        self.start_btn.setStyleSheet("font-weight: bold; padding: 6px 14px;")
+        self.start_btn.clicked.connect(self._confirm_and_start)
+
+        self.stop_btn = QPushButton("Cancel (Ctrl+C)")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._terminate_process)
+
+        clear_btn = QPushButton("Clear Log")
+        clear_btn.clicked.connect(self._clear_log)
+
+        btn_row.addWidget(self.start_btn)
+        btn_row.addWidget(self.stop_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(clear_btn)
+        main_layout.addLayout(btn_row)
+
+        # --- Console Output ---
+        log_group = QGroupBox("Installer Output")
+        log_layout = QVBoxLayout(log_group)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        mono = QFont("Monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        mono.setPointSize(10)
+        self.log_view.setFont(mono)
+        self.log_view.setStyleSheet("background-color: #121417; color: #e6edf3;")
+        log_layout.addWidget(self.log_view)
+        main_layout.addWidget(log_group, stretch=1)
+
+        self._on_boot_mode_changed(self.boot_mode_combo.currentText())
+
+    def _browse_script(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select installer.sh",
+            str(self.script_edit.text() or Path.cwd()),
+            "Shell Scripts (*.sh);;All Files (*)",
+        )
+        if file_path:
+            self.script_edit.setText(file_path)
+
+    def _browse_stage4_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Local Stage4 Tarball Directory",
+            str(Path.home()),
+        )
+        if folder:
+            self.local_dir_edit.setText(folder)
+
+    def _refresh_devices(self) -> None:
+        current = self.drive_combo.currentText().strip()
+        devices = detect_block_devices()
+
+        self.drive_combo.blockSignals(True)
+        self.drive_combo.clear()
+        if devices:
+            self.drive_combo.addItems(devices)
+            idx = self.drive_combo.findText(current)
+            self.drive_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.drive_combo.blockSignals(False)
+
+        self.start_btn.setEnabled(bool(devices))
+        self._on_drive_changed(self.drive_combo.currentText())
+
+    def _on_boot_mode_changed(self, mode: str) -> None:
+        is_uefi = mode == "UEFI"
+        self.removable_check.setEnabled(is_uefi)
+        if not is_uefi:
+            self.removable_check.setChecked(False)
+
+    def _on_drive_changed(self, drive: str) -> None:
+        # Match installer.sh default: F2FS for NVMe drives, EXT4 otherwise
+        if drive.strip().startswith("/dev/nvme"):
+            self.fs_combo.setCurrentText("F2FS")
+
+    def _clear_log(self) -> None:
+        self.log_view.clear()
+        self._last_prompt_index = -1
+
+    def _append_log(self, text: str, color: str | None = None) -> None:
+        clean = ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+        if not clean:
+            return
+        cursor = self.log_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        fmt = cursor.charFormat()
+        if color:
+            fmt.setForeground(QColor(color))
+        else:
+            fmt.setForeground(QColor("#e6edf3"))
+        cursor.setCharFormat(fmt)
+        cursor.insertText(clean)
+        self.log_view.setTextCursor(cursor)
+        self.log_view.ensureCursorVisible()
+
+    def _validate_inputs(self) -> tuple[bool, str]:
+        script = Path(self.script_edit.text().strip())
+        if not script.is_file():
+            return False, f"Installer script not found:\n{script}"
+
+        drive = self.drive_combo.currentText().strip()
+        if not drive or self.drive_combo.currentIndex() < 0 or not drive.startswith("/dev/"):
+            return False, "Please select an available whole block device from the dropdown."
+
+        boot_mode = self.boot_mode_combo.currentText()
+        if drive.startswith("/dev/nvme") and boot_mode != "UEFI":
+            return False, "UEFI firmware mode must be selected for NVMe drives."
+
+        local_dir = self.local_dir_edit.text().strip()
+        if local_dir and not Path(local_dir).is_dir():
+            return False, f"Specified local stage4 directory does not exist:\n{local_dir}"
+
+        return True, ""
+
+    def _confirm_and_start(self) -> None:
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Already Running", "An installation process is already running.")
+            return
+
+        ok, err_msg = self._validate_inputs()
+        if not ok:
+            QMessageBox.critical(self, "Invalid Configuration", err_msg)
+            return
+
+        drive = self.drive_combo.currentText().strip()
+        boot_mode = self.boot_mode_combo.currentText()
+        fs_type = self.fs_combo.currentText()
+        home_gb = self.home_size_spin.value()
+        root_gb = self.root_size_spin.value()
+        initrd = self.initrd_combo.currentText()
+
+        reply = QMessageBox.warning(
+            self,
+            "DESTRUCTIVE ACTION — Confirm Drive Wipe",
+            f"<b>ALL DATA ON <code>{drive}</code> WILL BE PERMANENTLY ERASED!</b><br><br>"
+            f"<b>Boot Mode:</b> {boot_mode}<br>"
+            f"<b>Filesystem:</b> {fs_type}<br>"
+            f"<b>Partitions:</b> /home = {home_gb} GB, / = {root_gb} GB<br>"
+            f"<b>Initramfs:</b> {initrd}<br><br>"
+            f"Are you sure you want to continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self._start_script()
+
+    def _build_answer_queue(self) -> list[str]:
+        """Map answers in exact order of read -r calls in installer.sh."""
+        verbose_ans = "YES" if self.verbose_check.isChecked() else "NO"
+        boot_mode = self.boot_mode_combo.currentText()
+        drive = self.drive_combo.currentText().strip()
+        removable_ans = "YES" if (boot_mode == "UEFI" and self.removable_check.isChecked()) else "NO"
+        fs_type = self.fs_combo.currentText()
+        home_gb = str(self.home_size_spin.value())
+        root_gb = str(self.root_size_spin.value())
+        initrd = self.initrd_combo.currentText()
+        local_dir = self.local_dir_edit.text().strip()
+
+        answers = [
+            verbose_ans,   # 1. verbose_prompt
+            boot_mode,     # 2. legacy_or_uefi
+            drive,         # 3. check_drive_prompt
+        ]
+        if boot_mode == "UEFI":
+            answers.append(removable_ans)  # 4. removable_prompt (UEFI only)
+        answers.extend([
+            fs_type,       # 5. choose_filesystem
+            home_gb,       # 6. partition_sizes -> HOME_PART_SIZE
+            root_gb,       # 7. partition_sizes -> ROOT_PART_SIZE
+            initrd,        # 8. initrd_type
+            local_dir,     # 9. find_or_fetch -> LOCAL_STAGE4_DIR
+        ])
+        return answers
+
+    def _start_script(self) -> None:
+        self._clear_log()
+        self._pending_answers = self._build_answer_queue()
+        self._cancel_requested = False
+
+        script_path = str(Path(self.script_edit.text().strip()).resolve())
+        if os.geteuid() == 0:
+            program = "/bin/bash"
+            args = [script_path]
+        else:
+            pkexec_path = shutil.which("pkexec")
+            if not pkexec_path:
+                QMessageBox.critical(
+                    self,
+                    "Root Privileges Required",
+                    "This script requires root privileges. Run the GUI as root or install pkexec.",
+                )
+                return
+            program = pkexec_path
+            args = ["/bin/bash", script_path]
+
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self._on_ready_read)
+        self.process.finished.connect(self._on_finished)
+        self.process.errorOccurred.connect(self._on_process_error)
+
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._append_log(f"Launching: {program} {' '.join(args)}\n", "#79c0ff")
+        self.process.start(program, args)
+
+    def _on_ready_read(self) -> None:
+        if not self.process or self._cancel_requested:
+            return
+        raw = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._append_log(raw)
+
+        # Send the next queued response when a new read-prompt block appears
+        # and the script has reached the interactive prompt phase.
+        full_text = self.log_view.toPlainText()
+        prompt_markers = [
+            "Enable verbose installation?",
+            "Please choose legacy or UEFI for installation.",
+            "Please choose your device for the installation",
+            "Is this a removable device such as a flash drive?",
+            "Please select your choice of filesystem.",
+            "Please specify the size for the home partition",
+            "Please specify the size for the root partition",
+            "Would you like a generic or targeted initramfs?",
+            "Specify local directory containing stage4 tarballs",
+        ]
+        latest_idx = -1
+        for marker in prompt_markers:
+            pos = full_text.rfind(marker)
+            if pos > latest_idx:
+                latest_idx = pos
+
+        if latest_idx > self._last_prompt_index and self._pending_answers:
+            self._last_prompt_index = latest_idx
+            answer = self._pending_answers.pop(0)
+            display_ans = answer if answer else "<Enter>"
+            self._append_log(f"[GUI -> {display_ans}]\n", "#a5d6ff")
+            self.process.write((answer + "\n").encode("utf-8"))
+
+    def _on_process_error(self, error: QProcess.ProcessError) -> None:
+        if self._cancel_requested:
+            return
+        self._append_log(f"\nProcess error: {error.name}\n", "#ff7b72")
+
+    def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        was_cancelled = self._cancel_requested
+        self._cancel_requested = False
+        self._pending_answers.clear()
+        self.start_btn.setEnabled(bool(detect_block_devices()))
+        self.stop_btn.setEnabled(False)
+
+        if was_cancelled:
+            self._append_log("\nInstallation cancelled by user (Ctrl+C / SIGINT).\n", "#d29922")
+            return
+
+        if exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0:
+            self._append_log("\nInstaller finished successfully (exit code 0).\n", "#7ee787")
+            QMessageBox.information(
+                self,
+                "Installation Complete",
+                "Installation finished successfully.\nDefault password for both 'lcnc' and 'root': gentoo-cnc123",
+            )
+        else:
+            self._append_log(
+                f"\nInstaller exited with code {exit_code} ({exit_status.name}).\n",
+                "#ff7b72",
+            )
+
+    def _signal_process_group(self, pid: int, sig: signal.Signals) -> None:
+        if pid <= 0:
+            return
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def _terminate_process(self) -> None:
+        if not self.process or self.process.state() == QProcess.ProcessState.NotRunning:
+            return
+
+        self._cancel_requested = True
+        self._pending_answers.clear()
+        self.stop_btn.setEnabled(False)
+        self._append_log("\nSending Ctrl+C (SIGINT)...\n", "#d29922")
+
+        pid = int(self.process.processId())
+        # Also send ASCII ETX (\x03) in case an interactive prompt/child reads stdin
+        self.process.write(b"\x03")
+        self._signal_process_group(pid, signal.SIGINT)
+
+        if not self.process.waitForFinished(2500):
+            self._append_log("Process still running; sending SIGTERM...\n", "#d29922")
+            self._signal_process_group(pid, signal.SIGTERM)
+            if not self.process.waitForFinished(2500):
+                self._append_log("Process still running; sending SIGKILL...\n", "#ff7b72")
+                self._signal_process_group(pid, signal.SIGKILL)
+                self.process.waitForFinished(1500)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    default_script = Path(__file__).resolve().with_name("installer.sh")
+    win = InstallerWindow(default_script)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
