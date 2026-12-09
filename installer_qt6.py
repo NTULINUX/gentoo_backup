@@ -140,7 +140,7 @@ class InstallerWindow(QMainWindow):
         main_layout.addWidget(header)
 
         # --- Script & Options ---
-        script_group = QGroupBox("Installer Script & General Options")
+        script_group = QGroupBox("General Options")
         script_form = QFormLayout(script_group)
 
         script_row = QHBoxLayout()
@@ -157,7 +157,7 @@ class InstallerWindow(QMainWindow):
         main_layout.addWidget(script_group)
 
         # --- Boot & Target Drive ---
-        target_group = QGroupBox("Firmware & Target Drive")
+        target_group = QGroupBox("Firmware and Target Drive")
         target_form = QFormLayout(target_group)
 
         self.boot_mode_combo = QComboBox()
@@ -182,7 +182,7 @@ class InstallerWindow(QMainWindow):
         main_layout.addWidget(target_group)
 
         # --- Filesystem, Sizes & Initramfs ---
-        storage_group = QGroupBox("Filesystem, Partition Sizes & Initramfs")
+        storage_group = QGroupBox("Filesystem, Partition Sizes and Initramfs")
         storage_form = QFormLayout(storage_group)
 
         self.fs_combo = QComboBox()
