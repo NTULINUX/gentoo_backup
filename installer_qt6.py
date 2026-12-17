@@ -109,6 +109,14 @@ def detect_block_devices() -> list[str]:
     return devices
 
 
+def _compact_form(group: QGroupBox) -> QFormLayout:
+    layout = QFormLayout(group)
+    layout.setContentsMargins(8, 6, 8, 6)
+    layout.setHorizontalSpacing(10)
+    layout.setVerticalSpacing(4)
+    return layout
+
+
 class InstallerWindow(QMainWindow):
     """Main window driving installer.sh through QProcess."""
 
@@ -124,7 +132,7 @@ class InstallerWindow(QMainWindow):
         self._updating_scroll: bool = False
 
         self.setWindowTitle("Gentoo LinuxCNC Stage4 Installer")
-        self.resize(920, 740)
+        self.resize(1120, 860)
         self._build_ui()
         self._refresh_devices()
 
@@ -132,6 +140,8 @@ class InstallerWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(10, 8, 10, 8)
+        main_layout.setSpacing(6)
 
         header = QLabel(
             "<b>Gentoo Stage4 Installer for LinuxCNC</b> — GUI Front End for <code>installer.sh</code>"
@@ -139,89 +149,97 @@ class InstallerWindow(QMainWindow):
         header.setTextFormat(Qt.TextFormat.RichText)
         main_layout.addWidget(header)
 
-        # --- Script & Options ---
-        script_group = QGroupBox("General Options")
-        script_form = QFormLayout(script_group)
+        # --- Script & Target Drive ---
+        target_group = QGroupBox("Script & Target")
+        target_form = _compact_form(target_group)
 
         script_row = QHBoxLayout()
+        script_row.setSpacing(6)
         self.script_edit = QLineEdit(str(self.script_path))
         script_browse_btn = QPushButton("Browse…")
         script_browse_btn.clicked.connect(self._browse_script)
-        script_row.addWidget(self.script_edit)
+        self.verbose_check = QCheckBox("Verbose output")
+        script_row.addWidget(self.script_edit, stretch=1)
         script_row.addWidget(script_browse_btn)
-        script_form.addRow("Script Path:", script_row)
-
-        self.verbose_check = QCheckBox("Enable verbose installation output")
-        script_form.addRow("Verbosity:", self.verbose_check)
-
-        main_layout.addWidget(script_group)
-
-        # --- Boot & Target Drive ---
-        target_group = QGroupBox("Firmware and Target Drive")
-        target_form = QFormLayout(target_group)
-
-        self.boot_mode_combo = QComboBox()
-        self.boot_mode_combo.addItems(["UEFI", "LEGACY"])
-        self.boot_mode_combo.currentTextChanged.connect(self._on_boot_mode_changed)
-        target_form.addRow("Firmware Mode:", self.boot_mode_combo)
+        script_row.addWidget(self.verbose_check)
+        target_form.addRow("Script:", script_row)
 
         drive_row = QHBoxLayout()
+        drive_row.setSpacing(6)
         self.drive_combo = QComboBox()
         self.drive_combo.currentTextChanged.connect(self._on_drive_changed)
-        refresh_btn = QPushButton("Refresh Drives")
+        refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self._refresh_devices)
         drive_row.addWidget(self.drive_combo, stretch=1)
         drive_row.addWidget(refresh_btn)
-        target_form.addRow("Target Drive:", drive_row)
-
-        self.removable_check = QCheckBox(
-            "Removable media (passes --removable to UEFI grub-install)"
-        )
-        target_form.addRow("Removable Media:", self.removable_check)
+        target_form.addRow("Drive:", drive_row)
 
         main_layout.addWidget(target_group)
 
-        # --- Filesystem, Sizes & Initramfs ---
-        storage_group = QGroupBox("Filesystem, Partition Sizes and Initramfs")
-        storage_form = QFormLayout(storage_group)
+        # --- Boot, Filesystem, Sizes & Stage4 ---
+        storage_group = QGroupBox("Boot & Storage")
+        storage_form = _compact_form(storage_group)
 
+        boot_row = QHBoxLayout()
+        boot_row.setSpacing(12)
+        self.boot_mode_combo = QComboBox()
+        self.boot_mode_combo.addItems(["UEFI", "LEGACY"])
+        self.boot_mode_combo.currentTextChanged.connect(self._on_boot_mode_changed)
+        self.removable_check = QCheckBox("Removable media (--removable for UEFI)")
+        boot_row.addWidget(self.boot_mode_combo)
+        boot_row.addWidget(self.removable_check)
+        boot_row.addStretch()
+        storage_form.addRow("Firmware:", boot_row)
+
+        fs_initrd_row = QHBoxLayout()
+        fs_initrd_row.setSpacing(12)
         self.fs_combo = QComboBox()
         self.fs_combo.addItems(["EXT4", "F2FS", "BTRFS", "XFS"])
-        storage_form.addRow("Filesystem:", self.fs_combo)
+        self.initrd_combo = QComboBox()
+        self.initrd_combo.addItems(["TARGETED", "GENERIC"])
+        fs_initrd_row.addWidget(self.fs_combo)
+        fs_initrd_row.addWidget(QLabel("Initramfs:"))
+        fs_initrd_row.addWidget(self.initrd_combo)
+        fs_initrd_row.addStretch()
+        storage_form.addRow("Filesystem:", fs_initrd_row)
 
+        sizes_row = QHBoxLayout()
+        sizes_row.setSpacing(12)
         self.home_size_spin = QSpinBox()
         self.home_size_spin.setRange(4, 16000)
         self.home_size_spin.setValue(4)
         self.home_size_spin.setSuffix(" GB")
-        storage_form.addRow("/home Size:", self.home_size_spin)
 
         self.root_size_spin = QSpinBox()
         self.root_size_spin.setRange(20, 16000)
         self.root_size_spin.setValue(20)
         self.root_size_spin.setSuffix(" GB")
-        storage_form.addRow("/ (Root) Size:", self.root_size_spin)
 
-        self.initrd_combo = QComboBox()
-        self.initrd_combo.addItems(["TARGETED", "GENERIC"])
-        storage_form.addRow("Initramfs Type:", self.initrd_combo)
+        sizes_row.addWidget(self.home_size_spin)
+        sizes_row.addWidget(QLabel("/ (Root):"))
+        sizes_row.addWidget(self.root_size_spin)
+        sizes_row.addStretch()
+        storage_form.addRow("/home:", sizes_row)
 
         dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
         self.local_dir_edit = QLineEdit()
         self.local_dir_edit.setPlaceholderText(
             "Leave empty to download stage4 tarballs from GitHub"
         )
         dir_browse_btn = QPushButton("Browse…")
         dir_browse_btn.clicked.connect(self._browse_stage4_dir)
-        dir_row.addWidget(self.local_dir_edit)
+        dir_row.addWidget(self.local_dir_edit, stretch=1)
         dir_row.addWidget(dir_browse_btn)
-        storage_form.addRow("Local Stage4 Dir:", dir_row)
+        storage_form.addRow("Stage4 Dir:", dir_row)
 
         main_layout.addWidget(storage_group)
 
         # --- Action Buttons ---
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         self.start_btn = QPushButton("Start Installation")
-        self.start_btn.setStyleSheet("font-weight: bold; padding: 6px 14px;")
+        self.start_btn.setStyleSheet("font-weight: bold; padding: 5px 12px;")
         self.start_btn.clicked.connect(self._confirm_and_start)
 
         self.stop_btn = QPushButton("Cancel (Ctrl+C)")
@@ -240,6 +258,7 @@ class InstallerWindow(QMainWindow):
         # --- Console Output ---
         log_group = QGroupBox("Installer Output")
         log_layout = QVBoxLayout(log_group)
+        log_layout.setContentsMargins(8, 6, 8, 6)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         mono = QFont("Monospace")
