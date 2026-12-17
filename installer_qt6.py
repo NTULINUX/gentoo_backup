@@ -190,13 +190,13 @@ class InstallerWindow(QMainWindow):
         storage_form.addRow("Filesystem:", self.fs_combo)
 
         self.home_size_spin = QSpinBox()
-        self.home_size_spin.setRange(2, 16000)
+        self.home_size_spin.setRange(4, 16000)
         self.home_size_spin.setValue(4)
         self.home_size_spin.setSuffix(" GB")
         storage_form.addRow("/home Size:", self.home_size_spin)
 
         self.root_size_spin = QSpinBox()
-        self.root_size_spin.setRange(16, 16000)
+        self.root_size_spin.setRange(20, 16000)
         self.root_size_spin.setValue(20)
         self.root_size_spin.setSuffix(" GB")
         storage_form.addRow("/ (Root) Size:", self.root_size_spin)

@@ -434,6 +434,63 @@ check_deps()
 	printf "\\n\\tDone.\\n"
 }
 
+choose_drive_prompt()
+{
+	printf "\\n\\tPlease choose your device for the installation
+\\ti.e. /dev/sda or /dev/nvme0n1 etc.
+\\033[0;33m
+\\tIMPORTANT:
+\\tDo not specify a partition, an entire drive is required.
+\\033[0m
+\\tTo bring up a list of possible devices, type: list
+\\tIf the list is too long to fully see, try: shortlist
+\\033[0;31m
+\\tWARNING:
+\\tALL DATA ON THE SPECIFIED DEVICE WILL BE REMOVED!
+\\tTHIS ACTION CANNOT BE UNDONE!
+\\033[0m\\n"
+
+	read -r "ENTIRE_DRIVE" ; printf "\\n"
+}
+
+removable_prompt()
+{
+	local REMOVABLE_ARG
+
+	printf "\\n\\tIs this a removable device such as a flash drive?\\n
+\\tThis is used to determine how GRUB will be installed (--removable)
+\\tIf this is a device which will be used only on this system, say no. (default)
+\\tSee: grub-install(8)\\n
+\\tValid options (Enter for default):
+\\t\\tYES/yes
+\\t\\tNO/no (default)\\n\\n"
+
+	read -r "REMOVABLE_ARG" ; printf "\\n"
+
+	if [[ "${REMOVABLE_ARG}" == "Y" || \
+		"${REMOVABLE_ARG}" == "YES" || \
+		"${REMOVABLE_ARG}" == "y" || \
+		"${REMOVABLE_ARG}" == "yes" ]]
+	then
+		REMOVABLE="TRUE"
+		printf "\\t%s: Removable media.
+\\tWill pass \`--removable\` to UEFI GRUB installation.\\n" "${ENTIRE_DRIVE}"
+	elif [[ "${REMOVABLE_ARG}" == "N" || \
+		"${REMOVABLE_ARG}" == "NO" || \
+		"${REMOVABLE_ARG}" == "n" || \
+		"${REMOVABLE_ARG}" == "no" || \
+		-z "${REMOVABLE_ARG}" ]]
+	then
+		REMOVABLE="FALSE"
+		printf "\\t%s: Persistent drive, non-removable.
+\\tUsing standard UEFI GRUB installation.\\n" "${ENTIRE_DRIVE}"
+	else
+		printf "\\n\\tError: Invalid selection: %s\\n" \
+			"${REMOVABLE_ARG}"
+		exit 1
+	fi
+}
+
 legacy_or_uefi()
 {
 	local INSTALL_TYPE_ARG
@@ -495,45 +552,13 @@ legacy_or_uefi()
 	fi
 }
 
-check_drive_prompt()
-{
-	printf "\\n\\tPlease choose your device for the installation
-\\ti.e. /dev/sda or /dev/nvme0n1 etc.
-\\033[0;33m
-\\tIMPORTANT:
-\\tDo not specify a partition, an entire drive is required.
-\\033[0m
-\\tTo bring up a list of possible devices, type: list
-\\tIf the list is too long to fully see, try: shortlist
-\\033[0;31m
-\\tWARNING:
-\\tALL DATA ON THE SPECIFIED DEVICE WILL BE REMOVED!
-\\tTHIS ACTION CANNOT BE UNDONE!
-\\033[0m\\n"
-
-	read -r "ENTIRE_DRIVE" ; printf "\\n"
-}
-
-removable_prompt()
-{
-	printf "\\n\\tIs this a removable device such as a flash drive?\\n
-\\tThis is used to determine how GRUB will be installed (--removable)
-\\tIf this is a device which will be used only on this system, say no. (default)
-\\tSee: grub-install(8)\\n
-\\tValid options (Enter for default):
-\\t\\tYES/yes
-\\t\\tNO/no (default)\\n\\n"
-
-	read -r "REMOVABLE_ARG" ; printf "\\n"
-}
-
 check_drive()
 {
 	local ROOT_BLOCK PARTITIONS i
 
 	printf "\\n\\tPreparing drives...\\n"
 
-	check_drive_prompt
+	choose_drive_prompt
 
 	while [[ "${ENTIRE_DRIVE}" == "list" || \
 		"${ENTIRE_DRIVE}" == "LIST" || \
@@ -543,11 +568,11 @@ check_drive()
 		case "${ENTIRE_DRIVE}" in
 			list|LIST)
 				fdisk -l
-				check_drive_prompt
+				choose_drive_prompt
 				;;
 			shortlist|SHORTLIST)
 				fdisk -l | grep "Disk" -A 0
-				check_drive_prompt
+				choose_drive_prompt
 				;;
 		esac
 	done
@@ -620,29 +645,6 @@ check_drive()
 	# GRUB's `--removable` flag is only applicable to UEFI platforms
 	if [[ "${INSTALL_TYPE}" == "UEFI" ]] ; then
 		removable_prompt
-
-		if [[ "${REMOVABLE_ARG}" == "Y" || \
-			"${REMOVABLE_ARG}" == "YES" || \
-			"${REMOVABLE_ARG}" == "y" || \
-			"${REMOVABLE_ARG}" == "yes" ]]
-		then
-			REMOVABLE="TRUE"
-			printf "\\t%s: Removable media.
-\\tWill pass \`--removable\` to UEFI GRUB installation.\\n" "${ENTIRE_DRIVE}"
-		elif [[ "${REMOVABLE_ARG}" == "N" || \
-			"${REMOVABLE_ARG}" == "NO" || \
-			"${REMOVABLE_ARG}" == "n" || \
-			"${REMOVABLE_ARG}" == "no" || \
-			-z "${REMOVABLE_ARG}" ]]
-		then
-			REMOVABLE="FALSE"
-			printf "\\t%s: Persistent drive, non-removable.
-\\tUsing standard UEFI GRUB installation.\\n" "${ENTIRE_DRIVE}"
-		else
-			printf "\\n\\tError: Invalid selection: %s\\n" \
-				"${REMOVABLE_ARG}"
-			exit 1
-		fi
 	else
 		REMOVABLE="FALSE"
 		printf "\\n\\tRemovable media not applicable.\\n"
@@ -705,7 +707,7 @@ partition_sizes()
 
 	printf "\\n\\tPlease specify the size for the home partition ( /home )
 \\tin gigabytes (GB.)\\n
-\\tValue must be between 2 and 16000 (2 = 2GB, 16000 = 16TB)
+\\tValue must be between 4 and 16000 (4 = 4GB, 16000 = 16TB)
 \\tValue must be an exact integer.
 \\tDo not specify a unit (i.e. m/M/MB g/G/GB t/T/TB)\\n\\n"
 
@@ -716,7 +718,7 @@ partition_sizes()
 	then
 		printf "\\n\\tError: Value must be an integer.\\n"
 		exit 1
-	elif [[ "${HOME_PART_SIZE}" -lt 2 || \
+	elif [[ "${HOME_PART_SIZE}" -lt 4 || \
 		"${HOME_PART_SIZE}" -gt 16000 ]]
 	then
 		printf "\\n\\tError: Value: %s out of range.\\n" \
@@ -726,7 +728,7 @@ partition_sizes()
 
 	printf "\\n\\tPlease specify the size for the root partition ( / )
 \\tin gigabytes (GB.)\\n
-\\tValue must be between 16 and 16000 (16 = 16GB, 16000 = 16TB)
+\\tValue must be between 20 and 16000 (20 = 20GB, 16000 = 16TB)
 \\tValue must be an exact integer.
 \\tDo not specify a unit (i.e. m/M/MB g/G/GB t/T/TB)\\n\\n"
 
@@ -737,7 +739,7 @@ partition_sizes()
 	then
 		printf "\\n\\tError: Value must be an integer.\\n"
 		exit 1
-	elif [[ "${ROOT_PART_SIZE}" -lt 16 || \
+	elif [[ "${ROOT_PART_SIZE}" -lt 20 || \
 		"${ROOT_PART_SIZE}" -gt 16000 ]]
 	then
 		printf "\\n\\tError: Value: %s out of range.\\n" \
@@ -1615,17 +1617,56 @@ unmount_all()
 		}
 	fi
 
-	umount "${ROOT_MOUNT}/dev/pts"
-	umount "${ROOT_MOUNT}/dev/shm"
-	umount "${ROOT_MOUNT}/dev"
+	umount "${ROOT_MOUNT}/dev/pts" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/dev/pts" ;
+		exit 1 ;
+	}
+
+	umount "${ROOT_MOUNT}/dev/shm" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/dev/shm" ;
+		exit 1 ;
+	}
+
+	umount "${ROOT_MOUNT}/dev" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/dev" ;
+		exit 1 ;
+	}
 
 	if [[ "${INSTALL_TYPE}" == "UEFI" ]] ; then
-		umount "${ROOT_MOUNT}/sys/firmware/efi/efivars"
+		umount "${ROOT_MOUNT}/sys/firmware/efi/efivars" || \
+		{
+			printf "\\n\\tError: Failed to unmount: %s\\n" \
+				"${ROOT_MOUNT}/sys/firmware/efi/efivars" ;
+			exit 1 ;
+		}
 	fi
 
-	umount "${ROOT_MOUNT}/sys"
-	umount "${ROOT_MOUNT}/proc"
-	umount "${ROOT_MOUNT}/run"
+	umount "${ROOT_MOUNT}/sys" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/sys" ;
+		exit 1 ;
+	}
+
+	umount "${ROOT_MOUNT}/proc" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/proc" ;
+		exit 1 ;
+	}
+
+	umount "${ROOT_MOUNT}/run" || \
+	{
+		printf "\\n\\tError: Failed to unmount: %s\\n" \
+			"${ROOT_MOUNT}/run" ;
+		exit 1 ;
+	}
 
 	umount "${BOOT_PART}" || \
 	{
@@ -1646,11 +1687,20 @@ unmount_all()
 
 cleanup()
 {
+	local i
+
 	printf "\\n\\tCleaning up...\\n"
 
 	printf "\\tRemoving stage4 files from final installation...\\n"
 
-	rm -f "${ROOT_MOUNT}/${STAGE4_NAME}."*
+	for i in "${STAGE4_FILES[@]}" ; do
+		rm -f "${ROOT_MOUNT}/${i}" || \
+		{
+			printf "\\n\\tError: Failed to remove: %s\\n" \
+				"${ROOT_MOUNT}/${i}" ;
+			exit 1 ;
+		}
+	done
 
 	sleep 5 && sync
 
