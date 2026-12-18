@@ -150,7 +150,7 @@ class InstallerWindow(QMainWindow):
         main_layout.addWidget(header)
 
         # --- Script & Target Drive ---
-        target_group = QGroupBox("Script & Target")
+        target_group = QGroupBox("Script and Target")
         target_form = _compact_form(target_group)
 
         script_row = QHBoxLayout()
@@ -177,7 +177,7 @@ class InstallerWindow(QMainWindow):
         main_layout.addWidget(target_group)
 
         # --- Boot, Filesystem, Sizes & Stage4 ---
-        storage_group = QGroupBox("Boot & Storage")
+        storage_group = QGroupBox("Boot and Storage")
         storage_form = _compact_form(storage_group)
 
         boot_row = QHBoxLayout()
